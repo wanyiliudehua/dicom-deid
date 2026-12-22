@@ -224,6 +224,37 @@ def test_dirname_leaks():
         assert not v.all_passed and v.filename_hits, "复验未查目录名"
 
 
+def test_vendor_uid_remap_and_invalid_ui_cleared():
+    """厂商/设备 UID（InstanceCreatorUID、ContentSequence 的 UID）必须重映射；
+    VR=UI 的非法值（如设备序列号 '13CT600098'）等长重映射，映射不了则置空并提示；
+    SecondaryCaptureDeviceID 必须清空。"""
+    with tempfile.TemporaryDirectory() as td:
+        src, out = Path(td) / "src", Path(td) / "out"
+        src.mkdir()
+        make_dcm(src / "a.dcm", BASE_UID + "71")
+        ds = pydicom.dcmread(str(src / "a.dcm"), force=True)
+        vendor = "1.3.46.670589.11.12345.6789"
+        ds.InstanceCreatorUID = vendor
+        ds.SecondaryCaptureDeviceID = "13CT600098"
+        item, bad = Dataset(), Dataset()
+        item.ValueType = "UIDREF"
+        item.UID = "13CT600098"       # 厂商塞进 UI 字段的设备序列号
+        bad.ValueType = "UIDREF"
+        bad.UID = "AB"                # 非法且太短 → 无法等长映射
+        ds.ContentSequence = pydicom.sequence.Sequence([item, bad])
+        ds.save_as(str(src / "a.dcm"), write_like_original=False)
+
+        s = deid_run(src, out, Policy(Profile.Aggressive))
+        o = pydicom.dcmread(str(next(out.glob("*.dcm"))), force=True)
+        assert str(o.InstanceCreatorUID) != vendor and len(str(o.InstanceCreatorUID)) == len(vendor)
+        u0 = str(o.ContentSequence[0].UID)
+        assert u0 != "13CT600098" and len(u0) == 10, f"ContentSequence UID 未等长重映射: {u0!r}"
+        assert str(o.ContentSequence[1].UID) == "", "非法且不可映射的 UI 值未被置空"
+        assert s.warnings, "非法 UID 被置空却未给出提示"
+        assert str(o.get("SecondaryCaptureDeviceID") or "") == "", "SecondaryCaptureDeviceID 未清空"
+        assert b"13CT600098" not in next(out.glob("*.dcm")).read_bytes()
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in fns:

@@ -191,6 +191,10 @@ def cmd_deid(args) -> int:
     print(f"  错误             : {len(s.errors)}")
     for f, e in s.errors[:10]:
         print(f"      {f}: {e}")
+    if s.warnings:
+        print(f"  提示(非法 UID 已置空): {len(s.warnings)}")
+        for kw, v in s.warnings[:10]:
+            print(f"      {kw}: {v!r} 不是合法 UID，且无法等长重映射 → 已置空")
     if not args.dry_run:
         print(f"  产物目录         : {out}（含 uid_map.json）")
 

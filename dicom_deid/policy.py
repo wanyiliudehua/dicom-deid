@@ -47,7 +47,7 @@ _BASE_CLEAR = [
     # 检查/机构标识
     "AccessionNumber", "StudyID", "InstitutionName", "InstitutionAddress",
     "InstitutionalDepartmentName", "InstitutionCodeSequence",
-    "StationName", "DeviceSerialNumber", "StudyDescription",
+    "StationName", "DeviceSerialNumber", "SecondaryCaptureDeviceID", "StudyDescription",
     # 人员姓名
     "ReferringPhysicianName", "PerformingPhysicianName", "OperatorsName",
     "PhysiciansOfRecord", "NameOfPhysiciansReadingStudy", "RequestingPhysician",
@@ -98,6 +98,10 @@ class Policy:
             "ReferencedStudyInstanceUID", "ReferencedSeriesInstanceUID",
             "RelatedFrameOfReferenceUID", "ConcatenationUID",
             "SynchronizationFrameOfReferenceUID", "MediaStorageSOPInstanceUID",
+            # 厂商/设备创建的 UID（旧版遗漏，会在产物里残留设备与厂商前缀）
+            # UID (0040,A124) 是 SR ContentSequence 里的 UIDREF 内容项
+            "UID", "InstanceCreatorUID", "CreatorVersionUID",
+            "OriginalSpecializedSOPClassUID",
         }
 
     @staticmethod

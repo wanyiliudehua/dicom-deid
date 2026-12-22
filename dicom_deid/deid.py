@@ -28,6 +28,8 @@ class Summary:
     renamed_files: int = 0
     uid_map_size: int = 0
     errors: list[tuple[str, str]] = field(default_factory=list)
+    # VR=UI 但取值不是合法 UID（如设备序列号被写进 UID 字段）、又无法等长重映射时被置空的字段
+    warnings: list[tuple[str, str]] = field(default_factory=list)
 
 
 def _walk_clear(ds: pydicom.Dataset, clear_kws: set[str], log: list[dict]) -> int:
@@ -72,24 +74,65 @@ def _walk_clear(ds: pydicom.Dataset, clear_kws: set[str], log: list[dict]) -> in
     return n
 
 
-def _remap_uids(ds: pydicom.Dataset, uid_kws: set[str], uid_map: UidMap) -> int:
-    """UID 长度保持重映射（含嵌套 Sequence）"""
+_VALID_UID = re.compile(r"^[0-9]+(\.[0-9]+)*$")
+
+
+def _remap_uids(ds: pydicom.Dataset, uid_kws: set[str], uid_map: UidMap,
+                warnings: list[tuple[str, str]] | None = None) -> int:
+    """UID 长度保持重映射（含嵌套 Sequence）。
+
+    - 关键字在 uid_kws 中，或 VR=UI 但值不是合法 UID（厂商把序列号等写进 UI 字段）：
+      走 UidMap 等长重映射；
+    - VR=UI 的非法值若无法等长重映射 → 置空并记录提示，避免原值残留在产物里。
+    """
     n = 0
     for elem in ds:
         if elem.VR == "SQ":
             for item in elem.value or []:
-                n += _remap_uids(item, uid_kws, uid_map)
+                n += _remap_uids(item, uid_kws, uid_map, warnings)
             continue
         kw = elem.keyword or ""
-        if kw in uid_kws:
-            old = str(elem.value)
-            if old:
-                r = uid_map.get_or_insert(old)
-                if r:
-                    new, _ = r
-                    if len(new) == len(old):
-                        elem.value = new
+        if elem.VR != "UI":
+            if kw in uid_kws:
+                old = str(elem.value)
+                if old:
+                    r = uid_map.get_or_insert(old)
+                    if r and len(r[0]) == len(old):
+                        elem.value = r[0]
                         n += 1
+            continue
+        old = str(elem.value)
+        if not old:
+            continue
+        in_kws = kw in uid_kws
+        parts: list[str] = []
+        changed = False
+        for p in old.split("\\"):
+            s = p.strip()
+            if not s:
+                parts.append(s)
+                continue
+            invalid = not _VALID_UID.match(s)
+            if not (in_kws or invalid):
+                parts.append(s)
+                continue
+            r = uid_map.get_or_insert(s)
+            if r and len(r[0]) == len(s):
+                parts.append(r[0])
+                changed = True
+                n += 1
+            elif invalid:
+                # 非法 UID 且无法等长映射 → 置空（不留原始设备/厂商字符串）
+                parts.append("")
+                changed = True
+                n += 1
+                if warnings is not None:
+                    warnings.append((kw or str(elem.tag), s[:64]))
+            else:
+                # 合法 UID 但映射不可用（过短）→ 保留
+                parts.append(s)
+        if changed:
+            elem.value = "\\".join(parts)
     return n
 
 
@@ -150,7 +193,7 @@ def run(src: Path, out: Path, policy: Policy,
 
             # UID 重映射
             uid_kws = Policy.uid_keywords()
-            n_uid = _remap_uids(ds, uid_kws, uid_map)
+            n_uid = _remap_uids(ds, uid_kws, uid_map, summary.warnings)
             summary.uids_remapped += n_uid
 
             # CSA 私有块
