@@ -255,6 +255,100 @@ def test_vendor_uid_remap_and_invalid_ui_cleared():
         assert b"13CT600098" not in next(out.glob("*.dcm")).read_bytes()
 
 
+def test_retired_curve_overlay_cleared_and_audited():
+    """R1：退休曲线/叠加组（5000/6000 组）审计报出、默认清除；clear_curves=False 可保留。"""
+    from dicom_deid.audit import run as audit_run
+    with tempfile.TemporaryDirectory() as td:
+        src, out = Path(td) / "src", Path(td) / "out"
+        src.mkdir()
+        make_dcm(src / "a.dcm", BASE_UID + "81")
+        ds = pydicom.dcmread(str(src / "a.dcm"), force=True)
+        ds.add_new((0x6000, 0x3000), "OW", b"BURNED")   # OverlayData 是重复组标签
+        ds.save_as(str(src / "a.dcm"), write_like_original=False)
+
+        rep = audit_run(src)
+        assert rep.retired_overlays, "审计未报出叠加组"
+        s = deid_run(src, out, Policy(Profile.Aggressive))
+        assert s.retired_cleared == 1
+        o = pydicom.dcmread(str(next(out.glob("*.dcm"))), force=True)
+        v = o[(0x6000, 0x3000)].value if (0x6000, 0x3000) in o else None
+        assert v is None or len(v) == 0, f"叠加组未清空: {v!r}"
+        assert not audit_run(out).retired_overlays, "产物仍报叠加组"
+
+        out2 = Path(td) / "out2"
+        deid_run(src, out2, Policy(Profile.Aggressive, clear_curves=False))
+        o2 = pydicom.dcmread(str(next(out2.glob("*.dcm"))), force=True)
+        assert bytes(o2[(0x6000, 0x3000)].value) == b"BURNED", "clear_curves=False 未保留"
+
+
+def test_date_shift_consistent_and_limited():
+    """R2：同 PatientID 偏移一致、不同患者不同、DT 时间保留、偏移 ≤ 上限、TM 不动。"""
+    from datetime import date
+    with tempfile.TemporaryDirectory() as td:
+        src, out = Path(td) / "src", Path(td) / "out"
+        for name, pid, sd in (("p1", "P1", "20240115"), ("p2", "P2", "20240115")):
+            d = src / name
+            d.mkdir(parents=True)
+            make_dcm(d / "a.dcm", BASE_UID + "9" + name[-1])
+            ds = pydicom.dcmread(str(d / "a.dcm"), force=True)
+            ds.PatientID = pid
+            ds.StudyDate = sd
+            ds.StudyTime = "123456"
+            ds.AcquisitionDateTime = "20240115120000"
+            ds.save_as(str(d / "a.dcm"), write_like_original=False)
+        s = deid_run(src, out, Policy(Profile.Conservative, date_shift=True, max_shift_days=100))
+        assert s.dates_shifted >= 2
+        o1 = pydicom.dcmread(str(next((out / "p1").glob("*.dcm"))), force=True)
+        o2 = pydicom.dcmread(str(next((out / "p2").glob("*.dcm"))), force=True)
+        d1, d2 = str(o1.StudyDate), str(o2.StudyDate)
+        assert d1 != "20240115" and d2 != "20240115" and d1 != d2, (d1, d2)
+        delta = (date(2024, 1, 15) - date(int(d1[:4]), int(d1[4:6]), int(d1[6:8]))).days
+        assert 1 <= delta <= 100, delta
+        assert str(o1.StudyTime) == "123456", "TM 被改动"
+        assert str(o1.AcquisitionDateTime) == d1 + "120000", "DT 时间部分未保留"
+        assert (out / "shift_map.json").exists()
+
+
+def test_profile_file_overrides_and_phi_guard():
+    """R3：外部 profile 的 keep/replace/hash/remove 生效；keep PHI 字段会被守卫标出。"""
+    import json
+    from dicom_deid.policy import load_profile_file, phi_keep_conflicts, export_profile_dict
+    with tempfile.TemporaryDirectory() as td:
+        src, out = Path(td) / "src", Path(td) / "out"
+        src.mkdir()
+        make_dcm(src / "a.dcm", BASE_UID + "95")
+        ds = pydicom.dcmread(str(src / "a.dcm"), force=True)
+        ds.StudyDescription = "Brain CT"
+        ds.PatientSex = "M"
+        ds.BodyPartExamined = "HEAD"
+        ds.StudyID = "999"
+        ds.save_as(str(src / "a.dcm"), write_like_original=False)
+
+        pf = Path(td) / "profile.json"
+        pf.write_text(json.dumps({"version": 1, "actions": {
+            "StudyDescription": "keep",
+            "PatientSex": {"action": "replace", "value": "O"},
+            "BodyPartExamined": {"action": "hash", "length": 8},
+            "StudyID": "remove",
+        }}), encoding="utf-8")
+        ov = load_profile_file(pf)
+        assert phi_keep_conflicts(ov) == [], "StudyDescription 不该算 PHI keep 冲突"
+        deid_run(src, out, Policy(Profile.Conservative, overrides=ov))
+        o = pydicom.dcmread(str(next(out.glob("*.dcm"))), force=True)
+        assert str(o.StudyDescription) == "Brain CT", "profile keep 未生效"
+        assert str(o.PatientSex) == "O", "profile replace 未生效"
+        assert len(str(o.BodyPartExamined)) == 8, "profile hash 未按长度生效"
+        assert "StudyID" not in o, "profile remove 未生效"
+
+        bad = Path(td) / "bad.json"
+        bad.write_text(json.dumps({"actions": {"PatientName": "keep"}}), encoding="utf-8")
+        assert phi_keep_conflicts(load_profile_file(bad)) == ["PatientName"]
+        # 导出 → 回读 round-trip
+        exp = Path(td) / "a_export.json"
+        exp.write_text(json.dumps(export_profile_dict(Policy(Profile.Conservative))), encoding="utf-8")
+        assert load_profile_file(exp), "导出的 profile 无法回读"
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in fns:

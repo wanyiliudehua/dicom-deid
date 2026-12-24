@@ -4,6 +4,7 @@ import os
 import glob
 import re
 import json
+import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -27,6 +28,8 @@ class Summary:
     csa_uids_replaced: int = 0
     renamed_files: int = 0
     uid_map_size: int = 0
+    retired_cleared: int = 0          # 曲线/叠加组清除数
+    dates_shifted: int = 0            # 日期平移的元素数
     errors: list[tuple[str, str]] = field(default_factory=list)
     # VR=UI 但取值不是合法 UID（如设备序列号被写进 UID 字段）、又无法等长重映射时被置空的字段
     warnings: list[tuple[str, str]] = field(default_factory=list)
@@ -136,6 +139,112 @@ def _remap_uids(ds: pydicom.Dataset, uid_kws: set[str], uid_map: UidMap,
     return n
 
 
+def _clear_retired_groups(ds: pydicom.Dataset) -> int:
+    """清除退休的曲线/叠加组（5000-50FF / 6000-60FF）——常带烧录文字/标注，递归 SQ。"""
+    from .policy import is_retired_overlay_group
+    n = 0
+    for elem in ds:
+        if elem.VR == "SQ":
+            for item in elem.value or []:
+                n += _clear_retired_groups(item)
+            continue
+        if not is_retired_overlay_group(elem.tag.group):
+            continue
+        try:
+            v = elem.value
+            if v is None or (hasattr(v, "__len__") and len(v) == 0) or str(v).strip() == "":
+                continue
+        except Exception:
+            pass
+        elem.value = b"" if elem.VR in ("OB", "OW", "OF", "UN") else ""
+        n += 1
+    return n
+
+
+_DATE_HEAD = re.compile(r"^(\d{4})(\d{2})(\d{2})(.*)$", re.S)
+
+
+def _shift_date_value(s: str, offset: int) -> str | None:
+    """DA('YYYYMMDD') / DT('YYYYMMDDHHMMSS...') 前移 offset 天；非法返回 None。"""
+    m = _DATE_HEAD.match(s.strip())
+    if not m:
+        return None
+    try:
+        from datetime import date, timedelta
+        d0 = date(int(m.group(1)), int(m.group(2)), int(m.group(3))) - timedelta(days=offset)
+        return d0.strftime("%Y%m%d") + m.group(4)
+    except Exception:
+        return None
+
+
+def _date_offset(patient_id: str, max_shift_days: int) -> int:
+    """按原始 PatientID 的哈希生成偏移（1..max_shift_days，同患者同偏移）。"""
+    import hashlib
+    h = hashlib.sha256(f"DEID|date|{patient_id}".encode("utf-8")).hexdigest()
+    return 1 + int(h, 16) % max(1, int(max_shift_days))
+
+
+def _shift_dates(ds: pydicom.Dataset, date_kws: set[str], offset: int) -> int:
+    """日期平移（DA/DT，递归 SQ）；时间部分与非法/空值不动。返回修改的元素数。"""
+    n = 0
+    for elem in ds:
+        if elem.VR == "SQ":
+            for item in elem.value or []:
+                n += _shift_dates(item, date_kws, offset)
+            continue
+        if (elem.keyword or "") not in date_kws or elem.VR not in ("DA", "DT"):
+            continue
+        old = "" if elem.value is None else str(elem.value)
+        if not old.strip():
+            continue
+        parts = old.split("\\")
+        new_parts = []
+        changed = False
+        for p in parts:
+            ns = _shift_date_value(p, offset)
+            if ns is None:
+                new_parts.append(p)
+            else:
+                changed = changed or (ns != p)
+                new_parts.append(ns)
+        if changed:
+            elem.value = "\\".join(new_parts)
+            n += 1
+    return n
+
+
+def _apply_overrides(ds: pydicom.Dataset, overrides: dict, warnings: list) -> int:
+    """外部 profile 的 remove / replace / hash（递归 SQ）；clear/keep 已并入 clear_keywords。"""
+    import hashlib
+    n = 0
+    for elem in list(ds):
+        if elem.VR == "SQ":
+            for item in elem.value or []:
+                n += _apply_overrides(item, overrides, warnings)
+            continue
+        kw = elem.keyword or ""
+        rule = overrides.get(kw)
+        if rule is None:
+            continue
+        act = getattr(rule, "action", rule)
+        try:
+            if act == "remove":
+                del ds[elem.tag]
+                n += 1
+            elif act == "replace":
+                elem.value = str(getattr(rule, "value", "") or "")
+                n += 1
+            elif act == "hash":
+                length = int(getattr(rule, "length", 0) or 0)
+                old = "" if elem.value is None else str(elem.value)
+                h = hashlib.sha256(("DEID|" + old).encode("utf-8")).hexdigest()
+                elem.value = h[:length] if length > 0 else h
+                n += 1
+        except Exception as e:
+            warnings.append((kw, f"profile {act} 失败: {e}"))
+    return n
+
+
 def _fix_csa(ds: pydicom.Dataset, uid_map: UidMap) -> tuple[int, list[str]]:
     """CSA 私有块内厂商 UID 等长替换"""
     from pydicom.tag import Tag
@@ -176,6 +285,8 @@ def run(src: Path, out: Path, policy: Policy,
     summary = Summary(src_files=len(files))
     uid_map = UidMap()
     clear_kws = policy.clear_keywords()  # 提出循环：全量 DICOM 词典扫描只做一次
+    date_kws = Policy.date_keywords() if policy.date_shift else set()
+    shift_map: dict[str, int] = {}
     written: set[str] = set()
 
     total = len(files)
@@ -186,10 +297,15 @@ def run(src: Path, out: Path, policy: Policy,
         try:
             ds = pydicom.dcmread(fp, force=True)
             log = []
+            pid_orig = str(ds.get("PatientID", "") or "")  # 日期平移要按原始 PatientID 取偏移
 
             # 清空 PHI
             n_clear = _walk_clear(ds, clear_kws, log)
             summary.tags_cleared += n_clear
+
+            # 退休曲线/叠加组（常带烧录文字）
+            if policy.clear_curves:
+                summary.retired_cleared += _clear_retired_groups(ds)
 
             # UID 重映射
             uid_kws = Policy.uid_keywords()
@@ -200,6 +316,18 @@ def run(src: Path, out: Path, policy: Policy,
             csa_n, csa_errs = _fix_csa(ds, uid_map)
             summary.csa_uids_replaced += csa_n
             summary.errors.extend([(Path(fp).name, e) for e in csa_errs])
+
+            # 外部 profile：remove / replace / hash
+            if policy.overrides:
+                _apply_overrides(ds, policy.overrides, summary.warnings)
+
+            # 日期平移（仅 A 保守；B 已清空日期）
+            if policy.date_shift and policy.profile == Profile.Conservative:
+                off = _date_offset(pid_orig, policy.max_shift_days)
+                n_d = _shift_dates(ds, date_kws, off)
+                summary.dates_shifted += n_d
+                if n_d:
+                    shift_map[hashlib.sha256(pid_orig.encode("utf-8")).hexdigest()[:16]] = off
 
             # 审计标记（无条件写入，下游靠它识别已脱敏）
             ds.PatientIdentityRemoved = "YES"
@@ -239,13 +367,22 @@ def run(src: Path, out: Path, policy: Policy,
     with open(uid_map_path, 'w', encoding='utf-8') as fh:
         json.dump(uid_map.mapping, fh, ensure_ascii=False, indent=2)
 
+    if policy.date_shift and policy.profile == Profile.Conservative:
+        (out / "shift_map.json").write_text(
+            json.dumps(shift_map, ensure_ascii=False, indent=2), encoding="utf-8")
+
     # XML 侧车：全部处理；UID 按词边界整体替换，防止短 UID 截坏长 UID
     # 只匹配叶子属性（内容不含 <Attribute），否则父级 SQ 的匹配会把第一个子属性整个吞掉
     pat = re.compile(r'<Attribute Tag="([0-9A-Fa-f]{8})" VR="([A-Z]{2})">((?:(?!<Attribute)[\s\S])*?)</Attribute>')
     from pydicom.datadict import dictionary_keyword
+    from .policy import is_retired_overlay_group
+
     def repl(m):
-        # 与 DICOM 同一套清空规则（标签号→关键词），性别/年龄/体重/日期/姓名随策略清
-        if dictionary_keyword(int(m.group(1), 16)) in clear_kws:
+        # 与 DICOM 同一套清空规则（标签号→关键词），性别/年龄/体重/日期/姓名随策略清；
+        # 曲线/叠加组按 group 判定（同 DICOM 侧）
+        tag_int = int(m.group(1), 16)
+        if dictionary_keyword(tag_int) in clear_kws or (
+                policy.clear_curves and is_retired_overlay_group(tag_int >> 16)):
             return f'<Attribute Tag="{m.group(1)}" VR="{m.group(2)}"></Attribute>'
         return m.group(0)
     xml_files = [xf for xf in

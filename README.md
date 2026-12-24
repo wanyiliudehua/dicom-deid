@@ -6,7 +6,7 @@
 > sharing — with dual de-identification policies, length-preserving UID pseudonymization
 > and Siemens CSA private-tag handling.
 
-**v1.0.3 · Python ≥ 3.11 · Windows / macOS / Linux**
+**v1.1.0 · Python ≥ 3.11 · Windows / macOS / Linux**
 
 **Repository**: <https://github.com/wanyiliudehua/dicom-deid> · MIT License
 

@@ -67,7 +67,19 @@ class AuditReport:
     private_vendor_uids: dict[str, int] = field(default_factory=dict)
     filename_leaks: list[tuple[str, str]] = field(default_factory=list)
     dir_leaks: list[tuple[str, str]] = field(default_factory=list)
+    retired_overlays: dict[str, int] = field(default_factory=dict)  # 非空的曲线/叠加组元素
     consistency: Consistency = field(default_factory=Consistency)
+
+
+def _val_is_empty(v) -> bool:
+    if v is None:
+        return True
+    if isinstance(v, (bytes, bytearray)):
+        return len(v) == 0
+    try:
+        return str(v).strip() == ""
+    except Exception:
+        return False
 
 
 def collect_dicom_files(directory: Path) -> list[Path]:
@@ -107,6 +119,8 @@ def run(directory: Path, on_progress=None, extra_needles=()) -> AuditReport:
     files = collect_dicom_files(directory)
     fname_needles = list(FILENAME_NEEDLES) + [str(n) for n in extra_needles]
     rep = AuditReport(dir=str(directory), file_count=len(files))
+
+    from .policy import is_retired_overlay_group
 
     pids, pnames, accs = set(), set(), set()
     studies, series, sops = set(), set(), set()
@@ -151,6 +165,12 @@ def run(directory: Path, on_progress=None, extra_needles=()) -> AuditReport:
                         if any(uid.startswith(p.encode()) for p in VENDOR_PREFIXES):
                             key = uid.decode('ascii', errors='ignore')
                             rep.private_vendor_uids[key] = rep.private_vendor_uids.get(key, 0) + 1
+                continue
+
+            # 退休曲线/叠加组（5000-50FF / 6000-60FF）：非空即发现（常带烧录文字/标注）
+            if is_retired_overlay_group(elem.tag.group):
+                if not _val_is_empty(elem.value):
+                    rep.retired_overlays[tag_str] = rep.retired_overlays.get(tag_str, 0) + 1
                 continue
 
             lkw = kw.lower()

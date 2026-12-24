@@ -16,7 +16,7 @@ from dicom_deid.audit import run as audit_run, AuditReport
 app = FastAPI(
     title="DICOM-DeID API",
     description="DICOM 医学影像脱敏工具 REST 接口",
-    version="1.0.3",
+    version="1.1.0",
 )
 
 
@@ -48,7 +48,7 @@ class VerifyRequest(BaseModel):
 # ── 健康检查 ──────────────────────────────────────────
 @app.get("/health")
 async def health():
-    return {"status": "ok", "version": "1.0.3"}
+    return {"status": "ok", "version": "1.1.0"}
 
 
 # ── 审计接口 ──────────────────────────────────────────

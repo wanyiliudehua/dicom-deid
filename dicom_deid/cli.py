@@ -48,6 +48,7 @@ def _audit_dict(rep) -> dict:
         "private_vendor_uids": rep.private_vendor_uids,
         "filename_leaks": [{"file": f, "needle": n} for f, n in rep.filename_leaks],
         "dir_leaks": [{"dir": d, "needle": n} for d, n in rep.dir_leaks],
+        "retired_overlays": rep.retired_overlays,
         "consistency": dataclasses.asdict(rep.consistency),
     }
 
@@ -101,6 +102,9 @@ def cmd_audit(args) -> int:
     print(f"  目录名泄露       : {len(rep.dir_leaks)}")
     for d, n in rep.dir_leaks[:5]:
         print(f"      {d}/  命中 '{n}'")
+    print(f"  曲线/叠加组      : {len(rep.retired_overlays)} 个标签（共 {sum(rep.retired_overlays.values())} 处）")
+    for tg, cnt in sorted(rep.retired_overlays.items())[:5]:
+        print(f"      {tg}  x{cnt}（退休组常带烧录文字）")
     c = rep.consistency
     print(f"  一致性           : PatientID={c.patient_ids} PatientName={c.patient_names}")
     print(f"                     Accession={c.accession_numbers} Study={c.study_uids} Series={c.series_uids} SOP={c.sop_uids}")
@@ -111,8 +115,24 @@ def cmd_audit(args) -> int:
             encoding="utf-8")
         print(f"  报告已写入       : {args.json}")
 
+    pf = getattr(args, "profile_file", None)
+    if pf:
+        from .policy import load_profile_file, phi_keep_conflicts
+        try:
+            raw = Path(pf).read_text(encoding="utf-8")
+            j = json.loads(raw)
+            prof_s = j.get("profile") if isinstance(j, dict) else None
+            prof = Profile.from_str(prof_s) if prof_s else None
+            bad = phi_keep_conflicts(load_profile_file(pf), prof)
+        except Exception as e:
+            print(f"错误：profile 文件无效: {e}", file=sys.stderr)
+            return EXIT_ERROR
+        if bad:
+            print("⚠ profile 将保留审计判定的 PHI 字段: " + ", ".join(bad))
+
     findings = bool(rep.phi_tags or rep.person_names or rep.filename_leaks
-                    or rep.dir_leaks or rep.private_vendor_uids or rep.parse_errors)
+                    or rep.dir_leaks or rep.retired_overlays
+                    or rep.private_vendor_uids or rep.parse_errors)
     if findings:
         print("结论：发现 PHI/泄露风险，脱敏前请先确认策略。")
         return EXIT_FINDINGS
@@ -127,7 +147,9 @@ def cmd_audit(args) -> int:
 
 # ---------------------------------------------------------------- deid
 
-def _print_plan(src: Path, out: Path, profile: Profile, rename: bool, dry_run: bool) -> None:
+def _print_plan(src: Path, out: Path, profile: Profile, rename: bool, dry_run: bool,
+                clear_curves: bool = True, date_shift: bool = False,
+                max_shift_days: int = 3650) -> None:
     kept = Policy.kept_clinical(profile)
     print(f"[脱敏] {'试运行(dry-run，不写文件)' if dry_run else '执行'}")
     print(f"  源目录   : {src}")
@@ -139,6 +161,12 @@ def _print_plan(src: Path, out: Path, profile: Profile, rename: bool, dry_run: b
     print("  UID      : 长度保持重映射（含嵌套 SQ、CSA 私有块等长替换）")
     print(f"  文件名   : {'按新 SOPInstanceUID 重命名' if rename else '保持原名（⚠ 仍可能泄露设备序列号）'}")
     print("  目录结构 : 镜像源目录（旧 UID 命名的目录同步换成新 UID）")
+    print(f"  曲线/叠加: {'清除（5000/6000 组，--keep-curves 保留）' if clear_curves else '保留（--keep-curves）'}")
+    if date_shift:
+        if profile == Profile.Conservative:
+            print(f"  日期平移 : 按 PatientID 哈希整体前移 ≤{max_shift_days} 天（保持时序）")
+        else:
+            print("  日期平移 : B 策略已清空日期，忽略 --date-shift")
     print("  标记     : PatientIdentityRemoved=YES + DeidentificationMethod")
 
 
@@ -158,8 +186,31 @@ def cmd_deid(args) -> int:
         print(f"错误：{e}", file=sys.stderr)
         return EXIT_ERROR
 
+    keep_curves = getattr(args, "keep_curves", False)
+    date_shift = getattr(args, "date_shift", False)
+    max_shift_days = getattr(args, "max_shift_days", 3650)
+    profile_file = getattr(args, "profile_file", None)
+
+    overrides = None
+    if profile_file:
+        from .policy import load_profile_file, phi_keep_conflicts
+        try:
+            overrides = load_profile_file(profile_file)
+        except Exception as e:
+            print(f"错误：profile 文件无效: {e}", file=sys.stderr)
+            return EXIT_ERROR
+        bad = phi_keep_conflicts(overrides, profile)
+        if bad and not getattr(args, "force_keep_phi", False):
+            print("错误：profile 试图保留审计判定的 PHI 字段: " + ", ".join(bad)
+                  + "（确需保留请加 --force-keep-phi；审计仍会报出）", file=sys.stderr)
+            return EXIT_ERROR
+        if bad:
+            print("⚠ --force-keep-phi：以下 PHI 字段将被保留（审计仍会报）: " + ", ".join(bad))
+
     rename = not args.keep_filename
-    _print_plan(src, out, profile, rename, args.dry_run)
+    _print_plan(src, out, profile, rename, args.dry_run,
+                clear_curves=not keep_curves, date_shift=date_shift,
+                max_shift_days=max_shift_days)
     from .audit import collect_dicom_files
     _warn_skipped(src, collect_dicom_files(src))
 
@@ -176,7 +227,9 @@ def cmd_deid(args) -> int:
             print("已中止，未写任何文件。")
             return EXIT_ERROR
 
-    policy = Policy(profile=profile, rename_files=rename)
+    policy = Policy(profile=profile, rename_files=rename,
+                    clear_curves=not keep_curves, date_shift=date_shift,
+                    max_shift_days=max_shift_days, overrides=overrides)
     try:
         s = deid.run(src, out, policy, on_progress=_progress(args.quiet),
                      dry_run=args.dry_run, force=args.force)
@@ -185,6 +238,9 @@ def cmd_deid(args) -> int:
         return EXIT_ERROR
     print(f"  源文件/出文件    : {s.src_files} / {s.out_files}")
     print(f"  清空标签         : {s.tags_cleared}")
+    print(f"  曲线/叠加清除    : {s.retired_cleared}")
+    if s.dates_shifted or date_shift:
+        print(f"  日期平移         : {s.dates_shifted} 个元素")
     print(f"  UID 重映射       : {s.uids_remapped}（映射表 {s.uid_map_size} 条）")
     print(f"  CSA 内替换       : {s.csa_uids_replaced}")
     print(f"  重命名文件       : {s.renamed_files}")
@@ -237,6 +293,48 @@ def cmd_serve(args) -> int:
     print(f"DICOM-DeID API: http://{args.host}:{args.port}")
     uvicorn.run(app, host=args.host, port=args.port)
     return EXIT_OK
+
+
+# ---------------------------------------------------------------- profile (R3)
+
+def cmd_profile(args) -> int:
+    """导出 / 校验外部 JSON profile。"""
+    from .policy import Profile, Policy, export_profile_dict, load_profile_file, phi_keep_conflicts
+    sub = getattr(args, "profile_cmd", None)
+    if sub == "export":
+        try:
+            prof = Profile.from_str(args.profile)
+        except ValueError as e:
+            print(f"错误：{e}", file=sys.stderr)
+            return EXIT_ERROR
+        data = export_profile_dict(Policy(profile=prof))
+        txt = json.dumps(data, ensure_ascii=False, indent=2)
+        if getattr(args, "output", None) and args.output != "-":
+            Path(args.output).write_text(txt, encoding="utf-8")
+            print(f"profile 已导出: {args.output}（{len(data['actions'])} 条动作）")
+        else:
+            print(txt)
+        return EXIT_OK
+    if sub == "check":
+        try:
+            ov = load_profile_file(args.file)
+        except Exception as e:
+            print(f"错误：{e}", file=sys.stderr)
+            return EXIT_ERROR
+        bad = phi_keep_conflicts(ov)
+        try:
+            j = json.loads(Path(args.file).read_text(encoding="utf-8"))
+            prof_s = j.get("profile") if isinstance(j, dict) else None
+            if prof_s:
+                bad = phi_keep_conflicts(ov, Profile.from_str(prof_s))
+        except Exception:
+            pass
+        print(f"profile 有效: {len(ov)} 条动作")
+        if bad:
+            print("⚠ 将保留审计判定的 PHI 字段: " + ", ".join(bad))
+        return EXIT_OK
+    print("用法: dicom-deid profile export -p a|b [-o FILE] | dicom-deid profile check FILE", file=sys.stderr)
+    return EXIT_ERROR
 
 
 # ---------------------------------------------------------------- 向导
@@ -295,6 +393,8 @@ def build_parser() -> argparse.ArgumentParser:
     pa.add_argument("--json", metavar="FILE", help="报告另存为 JSON")
     pa.add_argument("--needle", action="append", metavar="STR",
                     help="追加文件名泄露特征串（可多次）")
+    pa.add_argument("--profile-file", metavar="FILE",
+                    help="检查 profile 是否会保留审计判定的 PHI 字段（仅提示，不改变审计）")
     pa.add_argument("-q", "--quiet", action="store_true", help="不显示逐文件进度")
     pa.set_defaults(func=cmd_audit)
 
@@ -305,6 +405,16 @@ def build_parser() -> argparse.ArgumentParser:
                     help="脱敏策略：a/conservative/保守 或 b/aggressive/激进")
     pd.add_argument("--keep-filename", action="store_true",
                     help="不按新 SOPInstanceUID 重命名（⚠ 原文件名可能泄露）")
+    pd.add_argument("--keep-curves", action="store_true",
+                    help="保留退休曲线/叠加组（5000/6000 组；默认清除，常带烧录文字）")
+    pd.add_argument("--date-shift", action="store_true",
+                    help="A 策略下按 PatientID 哈希整体前移日期（保持时序，≤--max-shift-days 天）")
+    pd.add_argument("--max-shift-days", type=int, default=3650, metavar="N",
+                    help="日期平移上限天数（默认 3650）")
+    pd.add_argument("--profile-file", metavar="FILE",
+                    help="外部 JSON profile：按标签覆盖 A/B 动作（clear/keep/remove/replace/hash）")
+    pd.add_argument("--force-keep-phi", action="store_true",
+                    help="允许 profile keep 审计判定的 PHI 字段（审计仍会报出）")
     pd.add_argument("--dry-run", action="store_true",
                     help="试运行：走完全部流程但不写任何文件")
     pd.add_argument("-y", "--yes", action="store_true", help="跳过确认（脚本化调用）")
@@ -313,6 +423,17 @@ def build_parser() -> argparse.ArgumentParser:
     pd.add_argument("--json", metavar="FILE", help="摘要另存为 JSON")
     pd.add_argument("-q", "--quiet", action="store_true", help="不显示逐文件进度")
     pd.set_defaults(func=cmd_deid)
+
+    ppr = sub.add_parser("profile", help="外部 profile：导出 / 校验")
+    psub = ppr.add_subparsers(dest="profile_cmd")
+    ppe = psub.add_parser("export", help="导出当前 A/B 策略为 profile JSON")
+    ppe.add_argument("-p", "--profile", required=True, metavar="P")
+    ppe.add_argument("-o", "--output", metavar="FILE", help="输出文件（默认标准输出）")
+    ppe.set_defaults(func=cmd_profile)
+    ppc = psub.add_parser("check", help="校验 profile JSON，并提示 keep 了哪些 PHI 字段")
+    ppc.add_argument("file")
+    ppc.set_defaults(func=cmd_profile)
+    ppr.set_defaults(func=cmd_profile)
 
     pt = sub.add_parser("tui", help="交互式 TUI")
     pt.set_defaults(func=cmd_tui)
