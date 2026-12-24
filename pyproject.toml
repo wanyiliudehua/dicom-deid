@@ -1,14 +1,12 @@
 [project]
 name = "dicom-deid"
-version = "1.1.0"
+version = "1.1.1"
 description = "DICOM 医学影像脱敏工具（交互式 TUI）"
 license = "MIT"
 requires-python = ">=3.11"
 dependencies = [
     "pydicom>=2.4",
-    "numpy>=1.24",
     "textual>=0.80",
-    "click>=8.0",
     "rich>=13.0",
 ]
 
